@@ -10,11 +10,16 @@ const CONFIG_CACHE_TTL_MS = 5000;
 let cachedConfig = null;
 let cachedConfigTs = 0;
 
+export function invalidateObservabilityConfigCache() {
+  cachedConfig = null;
+  cachedConfigTs = 0;
+}
+
 async function getObservabilityConfig() {
   if (cachedConfig && (Date.now() - cachedConfigTs) < CONFIG_CACHE_TTL_MS) return cachedConfig;
   try {
-    const { getSettings } = await import("./settingsRepo.js");
-    const settings = await getSettings();
+    const { getSettings, exportSettings } = await import("./settingsRepo.js");
+    const [settings, rawSettings] = await Promise.all([getSettings(), exportSettings()]);
     const envRequestLogs = process.env.ENABLE_REQUEST_LOGS;
     if (envRequestLogs !== undefined) {
       const enabled = envRequestLogs.toLowerCase() === "true";
@@ -28,11 +33,13 @@ async function getObservabilityConfig() {
       cachedConfigTs = Date.now();
       return cachedConfig;
     }
-    const envFallback = process.env.OBSERVABILITY_ENABLED !== "false";
-    const uiFlag = typeof settings.enableObservability === "boolean";
-    const enabled = uiFlag
-      ? settings.enableObservability
-      : envFallback;
+    const rawUiFlag = typeof rawSettings?.enableObservability === "boolean";
+    const envObservability = process.env.OBSERVABILITY_ENABLED;
+    const enabled = rawUiFlag
+      ? rawSettings.enableObservability
+      : (envObservability !== undefined
+          ? envObservability.toLowerCase() !== "false"
+          : settings.enableObservability !== false);
 
     cachedConfig = {
       enabled,

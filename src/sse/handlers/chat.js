@@ -9,6 +9,8 @@ import {
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings } from "@/lib/localDb";
+import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
+import * as usageDb from "@/lib/usageDb.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -188,6 +190,34 @@ export async function handleChat(request, clientRawRequest = null) {
 }
 
 /**
+ * Resolve effective thinking override in priority order:
+ *   1. Per-API-key + model (`apiKeyThinking[id|name].models[provider/model | model]`)
+ *   2. Per-API-key default (`apiKeyThinking[id|name].mode`)
+ *   3. Per-provider + model (`providerThinking[provider/model]` or `providerThinking[*\/model]`)
+ *   4. Per-provider (`providerThinking[provider]`)
+ */
+export function resolveThinkingOverride({ chatSettings, provider, model, apiKeyRecord = null }) {
+  if (!chatSettings || typeof chatSettings !== "object") return null;
+  const apiKeyThinking = chatSettings.apiKeyThinking || {};
+  const keyRefs = [apiKeyRecord?.id, apiKeyRecord?.name].filter(Boolean);
+  for (const keyRef of keyRefs) {
+    const cfg = apiKeyThinking[keyRef];
+    if (!cfg || typeof cfg !== "object") continue;
+    const modelCfg = cfg.models?.[`${provider}/${model}`] || cfg.models?.[model];
+    if (modelCfg?.mode) return { mode: modelCfg.mode };
+    if (cfg.mode) return { mode: cfg.mode };
+  }
+
+  const providerThinking = chatSettings.providerThinking || {};
+  return (
+    providerThinking[`${provider}/${model}`] ||
+    providerThinking[`*/${model}`] ||
+    providerThinking[provider] ||
+    null
+  );
+}
+
+/**
  * Handle single model chat request
  */
 async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
@@ -285,14 +315,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        usageDb.appendRequestLog?.({
+          model, provider, apiKey, endpoint: clientRawRequest?.endpoint || null,
+          status: `FAILED ${status}`, error: errorMsg,
+        })?.catch?.(() => {});
         return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
+        usageDb.appendRequestLog?.({
+          model, provider, apiKey, endpoint: clientRawRequest?.endpoint || null,
+          status: `FAILED ${HTTP_STATUS.NOT_FOUND}`, error: `No active credentials for provider: ${provider}`,
+        })?.catch?.(() => {});
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
       }
       log.warn("CHAT", "No more accounts available", { provider });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
+      const finalStatus = lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE;
+      usageDb.appendRequestLog?.({
+        model, provider, apiKey, endpoint: clientRawRequest?.endpoint || null,
+        status: `FAILED ${finalStatus}`, error: lastError || "All accounts unavailable",
+      })?.catch?.(() => {});
+      return errorResponse(finalStatus, lastError || "All accounts unavailable", lastHeaders);
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
@@ -310,7 +353,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings();
-    const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    const apiKeyRecord = apiKey ? await getApiKeyByKey(apiKey).catch(() => null) : null;
+    const providerThinking = resolveThinkingOverride({ chatSettings, provider, model, apiKeyRecord });
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },

@@ -133,21 +133,33 @@ async function ensureRingInitialized() {
   } catch {}
 }
 
-async function calculateCost(provider, model, tokens) {
-  if (!tokens || !provider || !model) return 0;
+async function calculateCostWithMeta(provider, model, tokens) {
+  if (!tokens || !provider || !model) return { cost: 0, meta: {} };
   try {
     const { getPricingForModel } = await import("./pricingRepo.js");
     const pricing = await getPricingForModel(provider, model);
-    if (!pricing) return 0;
+    if (!pricing) return { cost: 0, meta: {} };
 
     // Delegate the actual math to the single source of truth (avoids the two
     // copies drifting apart — see open-sse/providers/pricing.js for the
     // cache-inclusive prompt_tokens convention this assumes).
-    const { calculateCostFromTokens } = await import("open-sse/providers/pricing.js");
-    return calculateCostFromTokens(tokens, pricing);
+    const { calculateCostFromTokens, ZERO_PRICING } = await import("open-sse/providers/pricing.js");
+    const cost = calculateCostFromTokens(tokens, pricing);
+
+    // Subscription / Token Plan channels resolve to ZERO_PRICING for marginal spend;
+    // compute equivalent list-price cost in meta so plan value stays observable.
+    if (pricing === ZERO_PRICING) {
+      const listPricing = await getPricingForModel(provider, model, { ignoreSubscription: true });
+      if (listPricing && listPricing !== ZERO_PRICING) {
+        const equivalentCost = calculateCostFromTokens(tokens, listPricing);
+        return { cost: 0, meta: { billingType: "subscription", equivalentCost } };
+      }
+    }
+
+    return { cost, meta: {} };
   } catch (e) {
     console.error("Error calculating cost:", e);
-    return 0;
+    return { cost: 0, meta: {} };
   }
 }
 
@@ -227,9 +239,10 @@ export async function getActiveRequests() {
       };
     })
     .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
+      const isOkStatus = !e.status || e.status === "ok" || e.status === "success";
+      if (isOkStatus && e.promptTokens === 0 && e.completionTokens === 0) return false;
       const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
+      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${e.status}|${minute}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -245,7 +258,17 @@ export async function saveRequestUsage(entry) {
     const db = await getAdapter();
 
     if (!entry.timestamp) entry.timestamp = new Date().toISOString();
-    entry.cost = await calculateCost(entry.provider, entry.model, entry.tokens);
+    const status = entry.status || "ok";
+    const isSuccessStatus = status === "ok" || status === "success";
+    let billingMeta = {};
+    if (isSuccessStatus) {
+      const calculated = await calculateCostWithMeta(entry.provider, entry.model, entry.tokens);
+      entry.cost = calculated.cost;
+      billingMeta = calculated.meta;
+    } else {
+      entry.cost = 0;
+    }
+    const mergedMeta = { ...billingMeta, ...(entry.meta && typeof entry.meta === "object" ? entry.meta : {}) };
 
     const tokens = entry.tokens || {};
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
@@ -263,12 +286,13 @@ export async function saveRequestUsage(entry) {
            AND COALESCE(model, '') = COALESCE(?, '')
            AND COALESCE(connectionId, '') = COALESCE(?, '')
            AND COALESCE(apiKey, '') = COALESCE(?, '')
+           AND COALESCE(status, 'ok') = COALESCE(?, 'ok')
            AND promptTokens = ?
            AND completionTokens = ?
          ORDER BY id DESC LIMIT 1`,
         [
           entry.timestamp, entry.provider || null, entry.model || null,
-          entry.connectionId || null, entry.apiKey || null,
+          entry.connectionId || null, entry.apiKey || null, status,
           promptTokens, completionTokens,
         ]
       );
@@ -285,8 +309,8 @@ export async function saveRequestUsage(entry) {
         [
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
-          promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), stringifyJson({}),
+          promptTokens, completionTokens, entry.cost || 0, status,
+          stringifyJson(tokens), stringifyJson(mergedMeta),
         ]
       );
 
@@ -387,9 +411,10 @@ export async function getUsageStats(period = "all") {
       };
     })
     .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
+      const isOkStatus = !e.status || e.status === "ok" || e.status === "success";
+      if (isOkStatus && e.promptTokens === 0 && e.completionTokens === 0) return false;
       const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
+      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${e.status}|${minute}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -779,8 +804,26 @@ function formatLogDate(date = new Date()) {
   return `${pad(date.getDate())}-${pad(date.getMonth() + 1)}-${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-// No-op: request log is now derived from usageHistory table on read.
-export async function appendRequestLog() {}
+// Persist failed / retried request events into usageHistory so logs and failure
+// observability reflect non-200 outcomes (PENDING is transient in-memory only, and
+// 200 OK is already persisted with token counts by saveUsageStats).
+export async function appendRequestLog(entry) {
+  if (!entry || !entry.status) return;
+  const status = String(entry.status).trim();
+  if (!status || status === "PENDING" || status === "200 OK") return;
+
+  await saveRequestUsage({
+    provider: entry.provider || "unknown",
+    model: entry.model || "unknown",
+    connectionId: entry.connectionId || undefined,
+    apiKey: entry.apiKey || undefined,
+    endpoint: entry.endpoint || null,
+    tokens: entry.tokens || { prompt_tokens: 0, completion_tokens: 0 },
+    status,
+    timestamp: entry.timestamp || new Date().toISOString(),
+    meta: entry.error ? { error: String(entry.error).slice(0, 500) } : undefined,
+  });
+}
 
 export async function getRecentLogs(limit = 200) {
   try {

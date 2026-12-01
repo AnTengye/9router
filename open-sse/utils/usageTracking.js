@@ -165,8 +165,37 @@ export function canonicalizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+  // Native Gemini usageMetadata shape: candidatesTokenCount EXCLUDES thoughtsTokenCount,
+  // whereas promptTokenCount ALREADY includes cachedContentTokenCount. Fold thoughts into
+  // reasoning-inclusive completion_tokens to match OpenAI / Claude / toOpenAIUsage("gemini").
+  if (usage.promptTokenCount !== undefined || usage.candidatesTokenCount !== undefined) {
+    const prompt = num(usage.promptTokenCount);
+    const cached = num(usage.cachedContentTokenCount);
+    const reasoning = num(usage.thoughtsTokenCount);
+    let candidates = num(usage.candidatesTokenCount);
+    const total = num(usage.totalTokenCount);
+    if (candidates === 0 && total > 0) {
+      candidates = Math.max(0, total - prompt - reasoning);
+    }
+    const completion = candidates + reasoning;
+    const result = {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      total_tokens: prompt + completion,
+      cached_tokens: cached,
+      cache_creation_input_tokens: 0,
+    };
+    if (reasoning > 0) result.reasoning_tokens = reasoning;
+    return result;
+  }
+
   const completion = num(usage.completion_tokens ?? usage.output_tokens);
-  const reasoning = num(usage.reasoning_tokens);
+  const reasoning = num(
+    usage.reasoning_tokens ??
+    usage.completion_tokens_details?.reasoning_tokens ??
+    usage.output_tokens_details?.reasoning_tokens
+  );
   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
   // absent, so callers that pass a buildUsage() object through don't silently
@@ -189,11 +218,14 @@ export function canonicalizeUsage(usage) {
     cached = num(usage.cache_read_input_tokens);
     prompt = prompt + cached + cacheCreation;
   } else {
-    // OpenAI/Gemini path (or already-canonical input): prompt already includes cached_tokens.
+    // OpenAI/Responses/Gemini path (or already-canonical input): prompt already includes cached_tokens.
     // Mirror the cacheCreation fallback above: buildUsage() only ever emits the
-    // nested prompt_tokens_details.cached_tokens shape, so without this the
-    // cache-read count is silently dropped on every buildUsage()-derived usage.
-    cached = num(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    // nested prompt_tokens_details.cached_tokens shape (and Responses emits input_tokens_details).
+    cached = num(
+      usage.cached_tokens ??
+      usage.prompt_tokens_details?.cached_tokens ??
+      usage.input_tokens_details?.cached_tokens
+    );
   }
 
   const result = {
@@ -289,11 +321,20 @@ export function extractUsage(chunk) {
 
   // Gemini format (Antigravity)
   // Antigravity wraps usageMetadata inside response: { response: { usageMetadata: {...} } }
+  // Gemini candidatesTokenCount excludes thoughtsTokenCount — fold thoughts into
+  // completion_tokens (reasoning-inclusive) to match toOpenAIUsage("gemini") and OpenAI/Claude.
   const usageMeta = chunk.usageMetadata || chunk.response?.usageMetadata;
   if (usageMeta && typeof usageMeta === "object") {
+    const prompt = usageMeta.promptTokenCount || 0;
+    const thoughts = usageMeta.thoughtsTokenCount || 0;
+    const total = usageMeta.totalTokenCount || 0;
+    let candidates = usageMeta.candidatesTokenCount || 0;
+    if (candidates === 0 && total > 0) {
+      candidates = Math.max(0, total - prompt - thoughts);
+    }
     return normalizeUsage({
-      prompt_tokens: usageMeta.promptTokenCount || 0,
-      completion_tokens: usageMeta.candidatesTokenCount || 0,
+      prompt_tokens: prompt,
+      completion_tokens: candidates + thoughts,
       total_tokens: usageMeta.totalTokenCount,
       cached_tokens: usageMeta.cachedContentTokenCount,
       reasoning_tokens: usageMeta.thoughtsTokenCount

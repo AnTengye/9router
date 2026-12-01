@@ -112,16 +112,22 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (useTransport && credentials) credentials.runtimeTransport = useTransport;
   const stripList = getModelStrip(alias, model);
 
-  // Inject provider-level thinking config override (only if client hasn't set)
-  // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
-  if (providerThinking?.mode && providerThinking.mode !== "auto") {
+  // Inject provider/model/key-level thinking config override (only if client hasn't set).
+  // off/none uses reasoning_effort: "none" on non-Claude targets so normalizeThinkingConfig
+  // preserves it across all turn shapes and applyThinking emits provider-native disable (e.g.
+  // enable_thinking: false for Qwen/Z.ai).
+  if (providerThinking?.mode && providerThinking.mode !== "auto" && !extractThinking(body)) {
     const mode = providerThinking.mode;
-    if (mode === "on" && !body.thinking) {
+    if (mode === "on") {
       console.log("Injecting provider-level thinking config override: on");
       body = { ...body, thinking: { type: "enabled", budget_tokens: 10000 } };
-    } else if (mode === "off" && !body.thinking) {
-      body = { ...body, thinking: { type: "disabled" } };
-    } else if (!body.reasoning_effort) {
+    } else if (mode === "off" || mode === "none") {
+      if (targetFormat === FORMATS.CLAUDE) {
+        body = { ...body, thinking: { type: "disabled" } };
+      } else {
+        body = { ...body, reasoning_effort: "none" };
+      }
+    } else {
       body = { ...body, reasoning_effort: mode };
     }
   }
@@ -225,6 +231,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
     if (!translatedBody) {
       trackPendingRequest(model, provider, connectionId, false, true);
+      appendRequestLog({
+        model, provider, connectionId, apiKey, endpoint: clientRawRequest?.endpoint || null,
+        status: `FAILED ${HTTP_STATUS.BAD_REQUEST}`, error: `Failed to translate request for ${sourceFormat} → ${targetFormat}`,
+      }).catch(() => { });
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
     }
     toolNameMap = translatedBody._toolNameMap;
@@ -428,7 +438,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       ? error.status
       : (error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY);
     trackPendingRequest(model, provider, connectionId, false, true);
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${errorStatus}` }).catch(() => { });
+    appendRequestLog({ model, provider, connectionId, apiKey, endpoint: clientRawRequest?.endpoint || null, status: `FAILED ${errorStatus}`, error: error.message || String(error) }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
@@ -453,6 +463,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Handle 401/403 - try token refresh (skip for noAuth providers)
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+    const initialAuthStatus = providerResponse.status;
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
       // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
@@ -486,6 +497,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             providerOverrides,
           });
           if (retryResult.response.ok) {
+            appendRequestLog({
+              model, provider, connectionId, apiKey, endpoint: clientRawRequest?.endpoint || null,
+              status: `RETRY ${initialAuthStatus}`,
+            }).catch(() => { });
             providerResponse = retryResult.response;
             providerUrl = retryResult.url;
             providerResponseFormat = retryResult.responseFormat || targetFormat;
@@ -503,7 +518,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
+    appendRequestLog({ model, provider, connectionId, apiKey, endpoint: clientRawRequest?.endpoint || null, status: `FAILED ${statusCode}`, error: message }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
@@ -525,7 +540,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
-  const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
+  const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, apiKey, endpoint: clientRawRequest?.endpoint || null, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
   // Provider forced streaming but client wants JSON. The Responses wire always

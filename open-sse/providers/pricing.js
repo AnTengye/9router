@@ -14,6 +14,27 @@
  */
 export const FREE_MODEL_NAMESPACES = ["cline-free/"];
 
+/**
+ * Subscription / Token Plan providers whose upstream keys draw from a prepaid
+ * monthly plan or credit pool rather than per-token pay-as-you-go USD billing.
+ */
+export const SUBSCRIPTION_PLAN_PROVIDERS = new Set([
+  "alitp-intl",
+  "alicode",
+  "alicode-intl",
+  "xiaomi-tokenplan",
+]);
+
+/**
+ * Base URL patterns for custom OpenAI/Anthropic-compatible nodes backed by
+ * prepaid Token Plan / Coding Plan subscriptions (e.g. ali-tp on cn-beijing).
+ */
+export const SUBSCRIPTION_PLAN_URL_PATTERNS = [
+  /^https?:\/\/token-plan[.-][^/]*\.maas\.aliyuncs\.com(?:\/|$)/i,
+  /^https?:\/\/coding(?:-intl)?\.dashscope\.aliyuncs\.com(?:\/|$)/i,
+  /^https?:\/\/token-plan-[^/]*\.xiaomimimo\.com(?:\/|$)/i,
+];
+
 export const ZERO_PRICING = {
   input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0,
 };
@@ -23,6 +44,24 @@ export function isFreeModel(model) {
   if (!model) return false;
   const lower = String(model).toLowerCase();
   return FREE_MODEL_NAMESPACES.some((ns) => lower.startsWith(ns));
+}
+
+/**
+ * True when the provider or compatible node metadata represents a prepaid
+ * subscription / Token Plan channel rather than pay-as-you-go metering.
+ */
+export function isSubscriptionPlan(provider, context = null) {
+  const billingType = context?.billingType;
+  if (billingType === "payg") return false;
+  if (billingType === "subscription" || billingType === "token-plan" || billingType === "plan") {
+    return true;
+  }
+  if (provider && SUBSCRIPTION_PLAN_PROVIDERS.has(provider)) return true;
+  const baseUrl = context?.baseUrl;
+  if (typeof baseUrl === "string" && SUBSCRIPTION_PLAN_URL_PATTERNS.some((re) => re.test(baseUrl.trim()))) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -89,6 +128,8 @@ export const MODEL_PRICING = {
   "gpt-5.6-sol":                  { input: 5.00,  output: 30.00, cached: 0.50,  reasoning: 30.00,  cache_creation: 5.00  },
   // OpenAI Standard short-context pricing (developers.openai.com/api/docs/pricing).
   // Long-context pricing is higher, but this table currently stores one rate per model.
+  "gpt-6.2-astra":                { input: 8.00,  output: 40.00, cached: 0.40,  reasoning: 40.00,  cache_creation: 10.00 },
+  "gpt-6.2-sol":                  { input: 2.00,  output: 10.00, cached: 0.10,  reasoning: 10.00,  cache_creation: 2.50  },
   "gpt-6-astra":                  { input: 10.00, output: 50.00, cached: 1.00,  reasoning: 50.00,  cache_creation: 12.50 },
   "gpt-6.1-sol":                  { input: 2.00,  output: 10.00, cached: 0.10,  reasoning: 10.00,  cache_creation: 2.50  },
   "gpt-6.1-terra":                { input: 1.00,  output: 5.00,  cached: 0.05,  reasoning: 5.00,   cache_creation: 1.25  },
@@ -126,6 +167,11 @@ export const MODEL_PRICING = {
   "gemini-2.5-flash-lite":        { input: 0.15,  output: 1.25,  cached: 0.015, reasoning: 1.875,  cache_creation: 0.15  },
 
   // === Qwen ===
+  "qwen4-max":                    { input: 1.50,  output: 4.50,  cached: 0.075, reasoning: 4.50,   cache_creation: 1.875 },
+  "qwen4-max-preview":            { input: 1.50,  output: 4.50,  cached: 0.075, reasoning: 4.50,   cache_creation: 1.875 },
+  "qwen3.8-max":                  { input: 2.00,  output: 6.00,  cached: 0.25,  reasoning: 6.00,   cache_creation: 2.50  },
+  "qwen3.8-max-preview":          { input: 2.00,  output: 6.00,  cached: 0.25,  reasoning: 6.00,   cache_creation: 2.50  },
+  "qwen3.8-flash":                { input: 0.15,  output: 0.47,  cached: 0.016, reasoning: 0.47,   cache_creation: 0.20  },
   "qwen3-coder-plus":             { input: 1.00,  output: 4.00,  cached: 0.50,  reasoning: 6.00,   cache_creation: 1.00  },
   "qwen3-coder-flash":            { input: 0.50,  output: 2.00,  cached: 0.25,  reasoning: 3.00,   cache_creation: 0.50  },
 
@@ -161,6 +207,7 @@ export const MODEL_PRICING = {
   "glm-4.6v":                     { input: 0.75,  output: 3.00,  cached: 0.375, reasoning: 4.50,   cache_creation: 0.75  },
   "glm-4.7":                      { input: 0.75,  output: 3.00,  cached: 0.375, reasoning: 4.50,   cache_creation: 0.75  },
   "glm-5":                        { input: 1.00,  output: 4.00,  cached: 0.50,  reasoning: 6.00,   cache_creation: 1.00  },
+  "glm-5.3":                      { input: 1.40,  output: 4.40,  cached: 0.26,  reasoning: 4.40,   cache_creation: 1.40  },
 
   // === MiniMax ===
   "MiniMax-M3":                   { input: 0.30,  output: 1.20,  cached: 0.06,  reasoning: 1.80,   cache_creation: 0.30  },
@@ -412,17 +459,19 @@ export function matchPattern(pattern, model) {
 }
 
 /**
- * Resolve pricing for a model using the 4-step fallback chain:
+ * Resolve pricing for a model using the fallback chain:
  *   1. PROVIDER_PRICING[provider][model]
  *   2. free namespace (upstream bills $0)
- *   3. MODEL_PRICING[model]
- *   4. PATTERN_PRICING (glob match)
+ *   3. subscription / Token Plan channel (prepaid plan → $0 marginal cost unless ignoreSubscription)
+ *   4. MODEL_PRICING[model]
+ *   5. PATTERN_PRICING (glob match)
  *
  * @param {string} provider
  * @param {string} model
+ * @param {object|null} [context] optional { baseUrl, billingType, ignoreSubscription }
  * @returns {object|null}
  */
-export function getPricingForModel(provider, model) {
+export function getPricingForModel(provider, model, context = null) {
   if (!model) return null;
 
   // 1. Provider-specific override
@@ -433,12 +482,17 @@ export function getPricingForModel(provider, model) {
   // 2. Free namespaces bill $0 regardless of the model name behind them.
   if (isFreeModel(model)) return ZERO_PRICING;
 
-  // 3. Canonical model pricing (strip vendor prefix if needed: "deepseek/deepseek-chat" → "deepseek-chat")
+  // 3. Subscription / Token Plan channels draw from a prepaid quota pool.
+  if (!context?.ignoreSubscription && isSubscriptionPlan(provider, context)) {
+    return ZERO_PRICING;
+  }
+
+  // 4. Canonical model pricing (strip vendor prefix if needed: "deepseek/deepseek-chat" → "deepseek-chat")
   const baseModel = model.includes("/") ? model.split("/").pop() : model;
   if (MODEL_PRICING[baseModel]) return MODEL_PRICING[baseModel];
   if (MODEL_PRICING[model]) return MODEL_PRICING[model];
 
-  // 4. Pattern match
+  // 5. Pattern match
   for (const { pattern, pricing } of PATTERN_PRICING) {
     if (matchPattern(pattern, baseModel) || matchPattern(pattern, model)) {
       return pricing;
@@ -478,28 +532,44 @@ export function calculateCostFromTokens(tokens, pricing) {
   let cost = 0;
 
   const inputTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
-  const cachedTokens = tokens.cached_tokens || tokens.cache_read_input_tokens || 0;
-  const cacheCreationTokens = tokens.cache_creation_input_tokens || 0;
+  const cachedTokens =
+    tokens.cached_tokens ||
+    tokens.cache_read_input_tokens ||
+    tokens.prompt_tokens_details?.cached_tokens ||
+    tokens.input_tokens_details?.cached_tokens ||
+    0;
+  const cacheCreationTokens =
+    tokens.cache_creation_input_tokens ||
+    tokens.prompt_tokens_details?.cache_creation_tokens ||
+    0;
   // prompt_tokens is cache-inclusive (see canonicalizeUsage): cached + cache_creation
   // are subsets, so subtract both to avoid charging them at the full input rate.
   const nonCachedInput = Math.max(0, inputTokens - cachedTokens - cacheCreationTokens);
 
-  cost += nonCachedInput * (pricing.input / 1000000);
+  cost += nonCachedInput * ((pricing.input ?? 0) / 1000000);
 
   if (cachedTokens > 0) {
-    cost += cachedTokens * ((pricing.cached || pricing.input) / 1000000);
+    cost += cachedTokens * ((pricing.cached ?? pricing.input ?? 0) / 1000000);
   }
 
   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (pricing.output / 1000000);
+  const reasoningTokens =
+    tokens.reasoning_tokens ||
+    tokens.completion_tokens_details?.reasoning_tokens ||
+    tokens.output_tokens_details?.reasoning_tokens ||
+    0;
+  // completion_tokens / output_tokens is reasoning-inclusive (OpenAI, Responses, DashScope/Qwen,
+  // GLM, DeepSeek, Anthropic, and canonicalized Gemini): reasoning_tokens is a subset, so
+  // subtract it before applying output rate to prevent double-billing reasoning tokens.
+  const nonReasoningOutput = Math.max(0, outputTokens - reasoningTokens);
+  cost += nonReasoningOutput * ((pricing.output ?? 0) / 1000000);
 
-  const reasoningTokens = tokens.reasoning_tokens || 0;
   if (reasoningTokens > 0) {
-    cost += reasoningTokens * ((pricing.reasoning || pricing.output) / 1000000);
+    cost += reasoningTokens * ((pricing.reasoning ?? pricing.output ?? 0) / 1000000);
   }
 
   if (cacheCreationTokens > 0) {
-    cost += cacheCreationTokens * ((pricing.cache_creation || pricing.input) / 1000000);
+    cost += cacheCreationTokens * ((pricing.cache_creation ?? pricing.input ?? 0) / 1000000);
   }
 
   return cost;

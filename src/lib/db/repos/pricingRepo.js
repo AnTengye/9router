@@ -48,12 +48,30 @@ export async function getPricing() {
   return merged;
 }
 
-export async function getPricingForModel(provider, model) {
+export async function getPricingForModel(provider, model, context = null) {
   if (!model) return null;
   const userPricing = await getUserPricing();
   if (provider && userPricing[provider]?.[model]) return userPricing[provider][model];
+
+  let resolvedContext = context;
+  if (!resolvedContext && provider && (provider.startsWith("openai-compatible-") || provider.startsWith("anthropic-compatible-"))) {
+    try {
+      const { getProviderNodeById } = await import("./nodesRepo.js");
+      const node = await getProviderNodeById(provider);
+      if (node) {
+        resolvedContext = {
+          baseUrl: node.baseUrl,
+          billingType: node.billingType,
+          prefix: node.prefix,
+        };
+      }
+    } catch {
+      // Fail open if node lookup fails; fall back to canonical pricing.
+    }
+  }
+
   const { getPricingForModel: resolveConst } = await import("open-sse/providers/pricing.js");
-  return resolveConst(provider, model);
+  return resolveConst(provider, model, resolvedContext);
 }
 
 // Atomic merge inside transaction (per-provider read-modify-write)

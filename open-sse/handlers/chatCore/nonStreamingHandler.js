@@ -155,13 +155,18 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     };
 
     if (usage) {
+      const thoughts = usage.thoughtsTokenCount || 0;
+      const candidates = usage.candidatesTokenCount || 0;
       result.usage = {
-        prompt_tokens: (usage.promptTokenCount || 0) + (usage.thoughtsTokenCount || 0),
-        completion_tokens: usage.candidatesTokenCount || 0,
+        prompt_tokens: usage.promptTokenCount || 0,
+        completion_tokens: candidates + thoughts,
         total_tokens: usage.totalTokenCount || 0
       };
-      if (usage.thoughtsTokenCount > 0) {
-        result.usage.completion_tokens_details = { reasoning_tokens: usage.thoughtsTokenCount };
+      if (usage.cachedContentTokenCount > 0) {
+        result.usage.prompt_tokens_details = { cached_tokens: usage.cachedContentTokenCount };
+      }
+      if (thoughts > 0) {
+        result.usage.completion_tokens_details = { reasoning_tokens: thoughts };
       }
     }
     return result;
@@ -282,7 +287,11 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // Decloak tool_use names once on raw Claude body, before any translation (INPUT side)
   responseBody = decloakToolNames(responseBody, toolNameMap);
 
-  const usage = extractUsageFromResponse(responseBody);
+  const rawUsage = extractUsageFromResponse(responseBody);
+  const isGeminiUsage = !!(responseBody?.usageMetadata || responseBody?.response?.usageMetadata);
+  const usage = (isGeminiUsage && rawUsage?.reasoning_tokens > 0)
+    ? { ...rawUsage, completion_tokens: (rawUsage.completion_tokens || 0) + rawUsage.reasoning_tokens }
+    : rawUsage;
   appendLog({ tokens: usage, status: "200 OK" });
   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));

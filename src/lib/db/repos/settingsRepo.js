@@ -39,11 +39,13 @@ const DEFAULT_SETTINGS = {
   samlLoginLabel: "Sign in with SAML SSO",
   samlAttributeEmail: "email",
   samlAttributeName: "name",
-  enableObservability: false,
+  enableObservability: true,
   observabilityMaxRecords: 1000,
   observabilityBatchSize: 20,
   observabilityFlushIntervalMs: 5000,
   observabilityMaxJsonSize: 5,
+  providerThinking: {},
+  apiKeyThinking: {},
   outboundProxyEnabled: false,
   outboundProxyUrl: "",
   outboundNoProxy: "",
@@ -122,6 +124,10 @@ export async function updateSettings(updates) {
       [stringifyJson(next)],
     );
   });
+  try {
+    const { invalidateObservabilityConfigCache } = await import("./requestDetailsRepo.js");
+    invalidateObservabilityConfigCache();
+  } catch {}
   return mergeWithDefaults(next);
 }
 
