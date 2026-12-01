@@ -92,15 +92,16 @@ async function defaultUploadImage({ buffer, mediaType, credentials, proxyOptions
     mediaType: mediaType || "application/octet-stream",
   });
   const psd = credentials?.providerSpecificData || {};
-  // qodercli signs PUT /api/v2/image/upload with the ASCII byte-length string
-  // rather than the raw multipart binary bytes; signing the raw buffer makes
-  // upstream reject the upload with 403 {"code":"101","message":"Signature invalid"}.
-  const cosyHeaders = buildCosyHeaders(String(body.length), url, {
+  // Qoder's upload signer expects the ASCII decimal multipart length, while
+  // the request body and integrity headers must continue to describe `body`.
+  const cosyHeaders = buildCosyHeaders(body, url, {
     userId: psd.userId,
     authToken: credentials.accessToken,
     name: credentials.displayName || "",
     email: credentials.email || "",
     machineId: psd.machineId || deriveMachineId(psd.userId),
+  }, {
+    signatureBody: Buffer.from(String(body.length), "ascii"),
   });
   const headers = {
     ...cosyHeaders,
