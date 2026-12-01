@@ -177,16 +177,6 @@ function lastUserText(messages) {
   return "";
 }
 
-function stableHash(prefix, ...parts) {
-  const h = createHash("sha256");
-  h.update(prefix);
-  for (const p of parts) {
-    h.update("\0");
-    h.update(String(p ?? ""));
-  }
-  return h.digest("hex").slice(0, 16);
-}
-
 function stableChatRecordId(model, messages, tools, maxTokens, thinking) {
   const h = createHash("sha256");
   h.update("qoder-record\0");
@@ -298,6 +288,7 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
       log,
       proxyOptions,
       signal,
+      region,
       uploadFn,
     });
   } catch (err) {
@@ -343,8 +334,11 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
   }
 
   const lastUser = lastUserText(messages);
-  const psd = credentials.providerSpecificData || {};
-  const sessionId = stableHash("qoder-session", psd.userId, qoderKey);
+  // Generate a fresh session_id per request build (reused across queue-poll
+  // replays inside execute()). Pinning all requests for (userId, model) to one
+  // static hash permanently bricks the model once upstream marks that session
+  // "Session blocked" (406).
+  const sessionId = uuidv4().replaceAll("-", "");
   const recordId = stableChatRecordId(qoderKey, messages, tools, maxTokens, thinking);
 
   // Context-window tier (200K/400K/1M): the IDE picks one from model_config.context_config;
@@ -515,6 +509,7 @@ async function peekFirstQoderFrame(reader, decoder) {
         isError: true,
         isBilling: isBillingBlock(inner),
         statusVal,
+        message: inner || `upstream status ${statusVal}`,
         details: qoderErrorDetails(inner, statusVal),
       };
     }
@@ -955,12 +950,13 @@ export class QoderExecutor extends BaseExecutor {
         // successful peek means we consumed the head of a real completion, so
         // replay to get an intact stream.
         if (peek.isError) {
+          await reader.cancel().catch(() => {});
           const status = peek.isBilling ? HTTP_STATUS.FORBIDDEN
             : Number.isInteger(peek.statusVal) && peek.statusVal >= 400 && peek.statusVal <= 599
               ? peek.statusVal : HTTP_STATUS.BAD_GATEWAY;
           return {
             response: new Response(
-              JSON.stringify({ error: { message: peek.message || "qoder upstream error", code: peek.statusVal } }),
+              JSON.stringify({ error: peek.details || { message: peek.message || "qoder upstream error", code: peek.statusVal } }),
               { status, headers: { "Content-Type": "application/json" } },
             ),
             url: sent.url,
@@ -1020,6 +1016,7 @@ export class QoderExecutor extends BaseExecutor {
         return { response: wrapped, url: sent.url, headers: sent.headers, transformedBody: sent.transformedBody };
       }
 
+      await reader.cancel().catch(() => {});
       lastQueueInfo = queueInfo;
       const waitedMs = Date.now() - waitStartedAt;
       if (waitedMs >= maxQueueWaitMs) {

@@ -19,12 +19,13 @@ import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { parseDataUri } from "../../translator/concerns/image.js";
 import { OPENAI_BLOCK, CLAUDE_BLOCK } from "../../translator/schema/blocks.js";
 import { MAX_IMAGE_BYTES } from "../../config/mediaConfig.js";
-import { buildCosyHeaders } from "./cosy.js";
+import { buildCosyHeaders, deriveMachineId } from "./cosy.js";
 import {
   QODER_IMAGE_UPLOAD_SIG_PATH,
   QODER_INLINE_FALLBACK_MAX_BYTES,
   QODER_MAX_PAYLOAD_BYTES,
   qoderInferenceBase,
+  qoderRegionOf,
 } from "./constants.js";
 
 const IMAGE_MIME_RE = /^image\//i;
@@ -82,20 +83,24 @@ function extractUrlFromUploadResponse(json) {
   return null;
 }
 
-async function defaultUploadImage({ buffer, mediaType, credentials, proxyOptions, signal }) {
+async function defaultUploadImage({ buffer, mediaType, credentials, proxyOptions, signal, region = null }) {
   const requestId = uuidv4();
-  const url = `${qoderInferenceBase(credentials)}${`/algo${QODER_IMAGE_UPLOAD_SIG_PATH}`}?request_id=${requestId}`;
+  const effRegion = region || qoderRegionOf(credentials?.provider);
+  const url = `${qoderInferenceBase(credentials, effRegion)}${`/algo${QODER_IMAGE_UPLOAD_SIG_PATH}`}?request_id=${requestId}`;
   const { boundary, body } = buildMultipartFile(buffer, {
     fileName: `image.${mimeExt(mediaType)}`,
     mediaType: mediaType || "application/octet-stream",
   });
   const psd = credentials?.providerSpecificData || {};
-  const cosyHeaders = buildCosyHeaders(body, url, {
+  // qodercli signs PUT /api/v2/image/upload with the ASCII byte-length string
+  // rather than the raw multipart binary bytes; signing the raw buffer makes
+  // upstream reject the upload with 403 {"code":"101","message":"Signature invalid"}.
+  const cosyHeaders = buildCosyHeaders(String(body.length), url, {
     userId: psd.userId,
     authToken: credentials.accessToken,
     name: credentials.displayName || "",
     email: credentials.email || "",
-    machineId: psd.machineId || "",
+    machineId: psd.machineId || deriveMachineId(psd.userId),
   });
   const headers = {
     ...cosyHeaders,
@@ -120,7 +125,7 @@ async function defaultUploadImage({ buffer, mediaType, credentials, proxyOptions
   return uploaded;
 }
 
-async function uploadImageData({ base64, mediaType, credentials, proxyOptions, signal, log, uploadFn, cache }) {
+async function uploadImageData({ base64, mediaType, credentials, proxyOptions, signal, region, log, uploadFn, cache }) {
   const compact = String(base64 || "").replace(/\s/g, "");
   if (!compact) return null;
   const bytes = decodedBytes(compact);
@@ -139,7 +144,7 @@ async function uploadImageData({ base64, mediaType, credentials, proxyOptions, s
 
   const doUpload = uploadFn || defaultUploadImage;
   try {
-    const url = await doUpload({ buffer, mediaType, credentials, proxyOptions, signal });
+    const url = await doUpload({ buffer, mediaType, credentials, proxyOptions, signal, region });
     if (typeof url === "string" && url) {
       cache?.set(digest, url);
       return { url, bytes, mime: mediaType };
@@ -289,12 +294,13 @@ export async function rewriteQoderMessageAttachments(messages, {
   log,
   proxyOptions = null,
   signal = null,
+  region = null,
   uploadFn = null,
 } = {}) {
   const stats = { imageUrls: [], uploaded: 0, stubbed: 0 };
   if (!Array.isArray(messages) || messages.length === 0) return stats;
 
-  const ctx = { credentials, log, proxyOptions, signal, uploadFn, cache: new Map() };
+  const ctx = { credentials, log, proxyOptions, signal, region, uploadFn, cache: new Map() };
 
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
@@ -334,6 +340,7 @@ export async function rewriteQoderMessageAttachments(messages, {
 export function clearQoderUploadCache() {}
 
 export const __test__ = {
+  defaultUploadImage,
   extractUrlFromUploadResponse,
   decodedBytes,
   stubText,

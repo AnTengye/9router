@@ -423,7 +423,7 @@ export const PROVIDER_CAPABILITIES = {
     "auto":           { contextWindow: 200000, maxOutput: 32768 },
     "efficient":      { contextWindow: 200000, maxOutput: 32768 },
     "lite":           { contextWindow: 200000, maxOutput: 32768 },
-    "ultimate":       { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: true, thinkingLevels: ["none", "low", "medium", "high", "xhigh", "max"], contextWindow: 1000000, maxOutput: 128000 }, // Claude Opus 5
+    "ultimate":       { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], contextWindow: 1000000, maxOutput: 128000 }, // Claude Opus 5
     "performance":    { vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 }, // Claude Sonnet 5
     "smodel":         { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], contextWindow: 1000000, maxOutput: 128000 }, // Sonus; default 200K/high, tiers to 1M
     "cmodel":         { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], contextWindow: 1000000, maxOutput: 128000 }, // Cantus; default 200K/high, tiers to 1M

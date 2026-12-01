@@ -1,5 +1,16 @@
-import { describe, it, expect, vi } from "vitest";
-import { __test__ } from "../../open-sse/executors/qoder.js";
+import { afterEach, describe, it, expect, vi } from "vitest";
+
+const { proxyFetchMock } = vi.hoisted(() => ({ proxyFetchMock: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", async () => {
+  const actual = await vi.importActual("../../open-sse/utils/proxyFetch.js");
+  return {
+    ...actual,
+    proxyAwareFetch: (...args) => proxyFetchMock(...args),
+  };
+});
+
+import { QoderExecutor, __test__ } from "../../open-sse/executors/qoder.js";
+import * as qoderModels from "../../open-sse/services/qoderModels.js";
 
 const { wrapQoderSSE } = __test__;
 const duplicate = '{"code":"103","message":"Duplicate request"}';
@@ -93,5 +104,41 @@ describe("Qoder first-frame errors", () => {
       await reader.cancel();
     }
     expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("QoderExecutor first-frame error & queue propagation", () => {
+  afterEach(() => {
+    proxyFetchMock.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it("preserves upstream 406 details and cancels the reader on execute()", async () => {
+    vi.spyOn(qoderModels, "getQoderModelConfig").mockResolvedValue({
+      key: "ultimate",
+      source: "system",
+      is_reasoning: true,
+      max_output_tokens: 32768,
+    });
+    const blocked = '{"code":"provider_error","message":"Session blocked","type":"provider_error"}';
+    const { response, cancel } = upstream([frame(406, blocked)], { keepOpen: true });
+    proxyFetchMock.mockResolvedValue(response);
+
+    const executor = new QoderExecutor();
+    const result = await executor.execute({
+      model: "ultimate",
+      body: { model: "ultimate", messages: [{ role: "user", content: "hi" }], max_tokens: 32 },
+      stream: true,
+      credentials: {
+        accessToken: "dt-test-token",
+        providerSpecificData: { userId: "user-123", machineId: "machine-123" },
+      },
+    });
+
+    expect(result.response.status).toBe(406);
+    expect(cancel).toHaveBeenCalledOnce();
+    const json = await result.response.json();
+    expect(json.error.message).toContain("Session blocked");
+    expect(json.error.code).toBe("provider_error");
   });
 });

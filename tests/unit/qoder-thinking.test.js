@@ -152,4 +152,19 @@ describe("Qoder thinking through translation and request construction", () => {
     expect(getThinkingLevels("qoder", "dfmodel")).toEqual(["none", "low", "high", "max"]);
     expect(getThinkingLevels("qoder", "smodel")).not.toContain("none");
   });
+
+  it("aligns ultimate thinking capabilities with the live mandatory catalog", () => {
+    const caps = getCapabilitiesForModel("qoder", "ultimate");
+    expect(caps.thinkingCanDisable).toBe(false);
+    expect(getThinkingLevels("qoder", "ultimate")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("generates a fresh session_id across independent requests for the same account and model", async () => {
+    getQoderModelConfig.mockResolvedValue({ ...structuredClone(config), key: "ultimate" });
+    const first = (await build({}, { model: "ultimate" })).payload;
+    const second = (await build({}, { model: "ultimate" })).payload;
+    expect(first.session_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(second.session_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(first.session_id).not.toBe(second.session_id);
+  });
 });

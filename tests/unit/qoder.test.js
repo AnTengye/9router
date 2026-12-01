@@ -9,11 +9,20 @@
  *   - device flow URL construction
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import crypto from "crypto";
 
+const { proxyFetchMock } = vi.hoisted(() => ({ proxyFetchMock: vi.fn() }));
+vi.mock("../../open-sse/utils/proxyFetch.js", async () => {
+  const actual = await vi.importActual("../../open-sse/utils/proxyFetch.js");
+  return {
+    ...actual,
+    proxyAwareFetch: (...args) => proxyFetchMock(...args),
+  };
+});
+
 import { qoderEncodeBody } from "../../src/lib/qoder/encoding.js";
-import { buildCosyHeaders } from "../../src/lib/qoder/cosy.js";
+import { buildCosyHeaders, deriveMachineId } from "../../src/lib/qoder/cosy.js";
 import { QoderService } from "../../src/lib/oauth/services/qoder.js";
 import {
   QODER_CHAT_URL_ENCODED,
@@ -29,6 +38,7 @@ import {
   rewriteQoderMessageAttachments,
   clearQoderUploadCache,
   buildMultipartFile,
+  __test__ as qoderAttachmentInternals,
 } from "../../open-sse/shared/qoder/attachments.js";
 import { qoderInferenceBase } from "../../open-sse/shared/qoder/constants.js";
 
@@ -794,5 +804,54 @@ describe("rewriteQoderMessageAttachments", () => {
     expect(text).toContain(`name="file"`);
     expect(text).toContain("filename=\"image.png\"");
     expect(text).toContain(`--${boundary}`);
+  });
+});
+
+describe("defaultUploadImage COSY signing", () => {
+  afterEach(() => {
+    proxyFetchMock.mockReset();
+  });
+
+  it("signs PUT /algo/api/v2/image/upload with String(body.length) rather than raw multipart bytes", async () => {
+    const calls = [];
+    proxyFetchMock.mockImplementation(async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ result: { url: "https://cdn.qoder.example/uploaded.png" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const payload = Buffer.alloc(600 * 1024, 0xab);
+    const uploaded = await qoderAttachmentInternals.defaultUploadImage({
+      buffer: payload,
+      mediaType: "image/png",
+      credentials: {
+        accessToken: "dt-test-token",
+        provider: "qoder-cn",
+        providerSpecificData: { userId: "user-123" },
+      },
+      region: "cn",
+    });
+
+    expect(uploaded).toBe("https://cdn.qoder.example/uploaded.png");
+    expect(calls).toHaveLength(1);
+    const { url, init } = calls[0];
+    expect(url).toMatch(/^https:\/\/gateway\.qoder\.com\.cn\/algo\/api\/v2\/image\/upload\?request_id=/);
+    expect(init.method).toBe("PUT");
+
+    const lenStr = String(init.body.length);
+    expect(init.headers["Content-Length"]).toBe(lenStr);
+    expect(init.headers["Cosy-Sigpath"]).toBe("/api/v2/image/upload");
+    expect(init.headers["Cosy-Machineid"]).toBe(deriveMachineId("user-123"));
+    expect(init.headers["Cosy-Bodyhash"]).toBe(crypto.createHash("md5").update(lenStr).digest("hex"));
+    expect(init.headers["Cosy-Bodylength"]).toBe(String(lenStr.length));
+
+    const [, payloadB64, sig] = init.headers.Authorization.split(".");
+    const expectedSig = crypto
+      .createHash("md5")
+      .update(`${payloadB64}\n${init.headers["Cosy-Key"]}\n${init.headers["Cosy-Date"]}\n${lenStr}\n/api/v2/image/upload`)
+      .digest("hex");
+    expect(sig).toBe(expectedSig);
   });
 });
